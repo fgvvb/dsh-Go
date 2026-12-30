@@ -388,7 +388,7 @@ class _Replay {
         if (open == null) throw StateError('No active manual replay turn');
         return open();
       },
-      apiKey: () => key,
+      mind: () => CompanionMind.deepseek(apiKey: key),
     );
     agent = currentAgent;
     final handoff = CompanionMapHandoff(maps);
@@ -540,7 +540,12 @@ class _Replay {
           isCurrent: isTurnCurrent,
           onCommitted: currentAgent.confirmControlRevision,
           forgottenNotice: '已忘记。',
-          semanticRecall: (query) => memory.recallIds(query, characterId: role, isCurrent: isTurnCurrent),
+          semanticRecall: (query) => memory.recallIds(
+            query,
+            explicitUserInput: source['text']! as String,
+            characterId: role,
+            isCurrent: isTurnCurrent,
+          ),
         );
         final taskTools = CompanionAgentTaskTools(
           memoryTools: tools,
@@ -551,6 +556,7 @@ class _Replay {
           mapHandoff: handoff,
           ui: _ManualTaskUi(isTurnCurrent, (task) => record('task_accepted', {'task': task})),
           apiKey: key,
+          mind: CompanionMind.deepseek(apiKey: key),
           lightClientFactory: () => openTurnClient(),
           requestId: companionMemoryId,
         );

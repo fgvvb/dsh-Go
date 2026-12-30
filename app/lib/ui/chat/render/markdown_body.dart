@@ -18,18 +18,24 @@ import '../../../state/workspace_state.dart';
 import '../../common/edge_fade.dart';
 import '../../common/streaming_cursor.dart';
 import '../../theme/app_icons.dart';
+import '../../plugins/native/native_fence_block.dart';
+import '../../plugins/native/native_message_scope.dart';
 import '../../plugins/native/native_taps.dart' show openConfirmedLink;
 import '../../theme/theme.dart';
 import '../artifact_preview.dart';
 import '../dsh_ui/dsh_ui.dart';
+import '../dsh_ui/dsh_ui_app_block.dart';
 import 'code_block.dart';
+import 'html_block.dart';
 import 'markdown_blocks.dart';
 import 'markdown_image.dart';
 import 'markdown_math.dart';
+import 'markdown_prepare.dart';
 import 'markdown_split.dart';
 import 'math_syntax.dart';
 import 'stream_repair.dart';
 import 'table_syntax.dart';
+import 'windows_markdown_paths.dart';
 
 /// 流式光标的占位符(私用区码位)。拼在正文末尾,由 [InlinePattern] 换成
 /// 光标 —— 这样光标跟着最后一段文字走,而不是孤零零掉到正文下面。
@@ -153,12 +159,16 @@ class MarkdownBody extends StatefulWidget {
   }) {
     final colors = theme.colorScheme;
     final dsh = theme.extension<DshColors>()!;
+    final dark = theme.brightness == Brightness.dark;
+    final surfaces = theme.extension<DshSurfaces>();
+    final wallpaperGuarded = surfaces?.wallpaperGuarded ?? false;
+    final wallpaperInlineCode = wallpaperGuarded && reply?.inlineCodeBg == null && reply?.inlineCodeFg == null;
     // 表格底色三档只在两个填充上不同;隔行比表头再淡一档,能看出条带又不
     // 抢文字。
     final tableFills = tableTintFills(
       tint,
-      headerColor: dsh.codeWellHeader,
-      stripeColor: colors.onSurface.withValues(alpha: theme.brightness == Brightness.dark ? 0.06 : 0.05),
+      headerColor: wallpaperGuarded ? colors.onSurface.withValues(alpha: dark ? 0.10 : 0.08) : dsh.codeWellHeader,
+      stripeColor: colors.onSurface.withValues(alpha: dark ? 0.06 : 0.05),
     );
     final shrink = secondary ? 0.9 : 1.0;
     final headingColor =
@@ -195,8 +205,12 @@ class MarkdownBody extends StatefulWidget {
         fontFamilyFallback: AppType.monoFallback,
         fontSizeFactor: 0.875,
         color: reply?.inlineCodeFg ?? dsh.codeWellFg,
-        backgroundColor: reply?.inlineCodeBg ?? dsh.codeWellBg,
-        borderColor: dsh.codeWellBorder,
+        backgroundColor: wallpaperInlineCode
+            ? (dark ? Colors.white.withValues(alpha: 0.07) : colors.onSurface.withValues(alpha: 0.065))
+            : (reply?.inlineCodeBg ?? dsh.codeWellBg),
+        borderColor: wallpaperInlineCode
+            ? (dark ? Colors.white.withValues(alpha: 0.10) : colors.onSurface.withValues(alpha: 0.10))
+            : dsh.codeWellBorder,
         borderWidth: 0.5,
         borderRadius: const Radius.circular(AppShape.xs),
         padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 1),
@@ -249,7 +263,7 @@ class MarkdownBody extends StatefulWidget {
           headerBackground: tableFills.header,
           rowStripeColor: tableFills.stripe,
           cellPadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-          columnWidth: const MinColumnWidth(IntrinsicColumnWidth(), FixedColumnWidth(_maxColumnWidth)),
+          columnWidth: const _CappedIntrinsicColumnWidth(_maxColumnWidth),
           overflow: TableOverflow.scroll,
         ),
       ),
@@ -309,15 +323,18 @@ class MarkdownBody extends StatefulWidget {
   }
 
   static void _preview(BuildContext context, String sessionId, String path) {
-    Navigator.of(context).push(
-      ArtifactPreviewPage.route(
-        sessionId: sessionId,
-        artifact: Artifact(
-          path: path,
-          origin: ArtifactOrigin.linked,
-          turn: MarkdownImageScope.maybeOf(context)?.turn ?? 0,
-          snapshotImage:
-              MarkdownImageScope.maybeOf(context)?.turn != null && artifactKindOf(path) == ArtifactKind.image,
+    unawaited(
+      openPreview(
+        context,
+        ArtifactPreviewPage(
+          sessionId: sessionId,
+          artifact: Artifact(
+            path: path,
+            origin: ArtifactOrigin.linked,
+            turn: MarkdownImageScope.maybeOf(context)?.turn ?? 0,
+            snapshotImage:
+                MarkdownImageScope.maybeOf(context)?.turn != null && artifactKindOf(path) == ArtifactKind.image,
+          ),
         ),
       ),
     );
@@ -452,6 +469,10 @@ class MarkdownBody extends StatefulWidget {
   };
 
   static final _hostLabel = RegExp(r'^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$');
+  static final _whitespace = RegExp(r'\s');
+  static final _whitespaceRun = RegExp(r'\s+');
+  static final _hostTerminator = RegExp('[/?#]');
+  static final _alphaEnding = RegExp(r'^[a-z]{2,}$');
 
   /// `example.com`, `www.example.com/docs`, `github.io` — a link target that
   /// names a website without `https://` — as the https URL; null for
@@ -462,16 +483,16 @@ class MarkdownBody extends StatefulWidget {
     if (target.startsWith('<') && target.endsWith('>')) {
       target = target.substring(1, target.length - 1).trim();
     }
-    if (target.isEmpty || target.contains(RegExp(r'\s'))) return null;
+    if (target.isEmpty || target.contains(_whitespace)) return null;
     final uri = Uri.tryParse(target);
     if (uri == null || uri.hasScheme || uri.hasAuthority) return null;
     // The host as written: Uri drops a leading `./`, which makes it a path.
-    final end = target.indexOf(RegExp('[/?#]'));
+    final end = target.indexOf(_hostTerminator);
     final host = (end < 0 ? target : target.substring(0, end)).toLowerCase();
     final labels = host.split('.');
     if (labels.length < 2 || !labels.every(_hostLabel.hasMatch)) return null;
     final ending = labels.last;
-    if (!RegExp(r'^[a-z]{2,}$').hasMatch(ending) || _fileEndings.contains(ending)) return null;
+    if (!_alphaEnding.hasMatch(ending) || _fileEndings.contains(ending)) return null;
     final site = ending.length == 2 || _siteEndings.contains(ending) || labels.first == 'www';
     return site ? Uri.tryParse('https://$target') : null;
   }
@@ -505,7 +526,7 @@ class MarkdownBody extends StatefulWidget {
 
   static Widget _buildCode(BuildContext context, String name, String code, bool closed) {
     final info = name.trim();
-    final language = info.isEmpty ? null : info.split(RegExp(r'\s+')).first;
+    final language = info.isEmpty ? null : info.split(_whitespaceRun).first;
     // A visual reply (dsh-ui): drawn as native cards. The cursor sentinel inside an open fence means it is still
     // streaming; open without it means the reply was cut short.
     if (language == 'dsh-ui') {
@@ -514,6 +535,18 @@ class MarkdownBody extends StatefulWidget {
         streaming: !closed && (code.contains(_cursorSentinel) || _RevealStreaming.of(context)),
         closed: closed,
       );
+    }
+    // A mini app (dsh-app): HTML run in a sandboxed WebView card.
+    if (language == 'dsh-app') {
+      return DshUiAppBlock(
+        source: code.replaceAll(_cursorSentinel, ''),
+        streaming: !closed && (code.contains(_cursorSentinel) || _RevealStreaming.of(context)),
+        closed: closed,
+      );
+    }
+    // A web page (html): the page once written, or its code ([HtmlFenceBlock]).
+    if ((language?.toLowerCase() == 'html' || language?.toLowerCase() == 'htm') && htmlPreviewSupported) {
+      return HtmlFenceBlock(code: code.replaceAll(_cursorSentinel, ''), closed: closed);
     }
     // A display formula still streaming in ([normalizeMath]): its source,
     // muted, until the closing `$$` arrives and it can be drawn whole.
@@ -524,6 +557,22 @@ class MarkdownBody extends StatefulWidget {
         style: style,
         trailing: code.contains(_cursorSentinel) ? _cursorSpan(style) : null,
       );
+    }
+    // Plugin `message.fences` only apply to chat replies inside a NativeMessageScope
+    // (never theme previews, release notes, forum posts or standalone markdown).
+    final messageScope = NativeMessageScope.maybeOf(context);
+    if (messageScope != null && language != null && language.isNotEmpty && _hasProviderScope(context)) {
+      final container = ProviderScope.containerOf(context, listen: false);
+      final fence = matchNativeFence(container, language: language, backend: messageScope.backend);
+      if (fence != null) {
+        return NativeFenceBlock(
+          fence: fence,
+          language: language,
+          source: code.replaceAll(_cursorSentinel, ''),
+          streaming: !closed && (code.contains(_cursorSentinel) || _RevealStreaming.of(context)),
+          closed: closed,
+        );
+      }
     }
     return CodeBlock(
       code: code.replaceAll(_cursorSentinel, ''),
@@ -584,8 +633,10 @@ class MarkdownBody extends StatefulWidget {
   /// placed. With [repairBareViews] a bare `dsh-ui` JSON block gets its fence
   /// back first (see [fenceBareDshUiViews]).
   @visibleForTesting
-  static String prepareSource(String text, {bool streaming = false, bool repairBareViews = false}) =>
-      _prepareSource(text, streaming: streaming, repairBareViews: repairBareViews);
+  static String prepareSource(String text, {bool streaming = false, bool repairBareViews = false}) {
+    final source = _prepareMarkdown(text, repairBareViews: repairBareViews, streaming: streaming);
+    return streaming ? repairStreamingMarkdown(source, cursor: _cursorSentinel) : source;
+  }
 
   /// Characters a second when the model is slower than this; the reveal goes faster
   /// by itself when it would fall behind. Near a comfortable reading pace, so the text
@@ -595,45 +646,14 @@ class MarkdownBody extends StatefulWidget {
   /// How long the newest words take to fade in.
   static const _revealFade = 0.24;
 
-  /// [text] for the reveal. Only ever appended to while streaming, as the reveal needs
-  /// (a rewrite far from the end would retype the message): a table's header is bolded
-  /// as its delimiter row arrives, right at the end and for good, so its columns don't
-  /// change when the reply finishes. Formulas are left to the library's own hold.
-  static String _prepareRevealed(String text, {required bool repairBareViews}) {
+  /// Shared preparation before tail repair. The reveal uses [streaming] false:
+  /// formulas are left to the library's own hold, while table headers become
+  /// bold as their delimiter arrives, so columns do not change on completion.
+  static String _prepareMarkdown(String text, {required bool repairBareViews, bool streaming = false}) {
     final repaired = repairBareViews ? fenceBareDshUiViews(text) : text;
-    return prepareTables(normalizeMath(repaired));
+    String prepareSyntax(String source) => prepareTables(normalizeMath(source, streaming: streaming));
+    return prepareSyntax(normalizeWindowsMarkdownPaths(repaired, prepare: prepareSyntax, html: _markdownHtml));
   }
-
-  static String _prepareSource(
-    String text, {
-    bool streaming = false,
-    bool repairBareViews = false,
-    StreamingMarkdownRepair? repair,
-  }) {
-    final repaired = repairBareViews ? fenceBareDshUiViews(text) : text;
-    final source = prepareTables(normalizeMath(repaired, streaming: streaming));
-    if (!streaming) return source;
-    return _withCursor(repair?.repair(source) ?? repairStreamingMarkdown(source));
-  }
-
-  /// [text] with the cursor sentinel where the reader's eye is: at the end
-  /// of the last line, except that a closing fence or a display formula's
-  /// `\]` must stay alone on its line, and a table row takes it inside its
-  /// last cell rather than as a new cell after the pipe.
-  static String _withCursor(String text) {
-    final last = text.substring(text.lastIndexOf('\n') + 1).trim();
-    if (_fenceLine.hasMatch(last) || last.endsWith(r'\]')) {
-      return '$text\n$_cursorSentinel';
-    }
-    if (last.length > 1 && last.startsWith('|') && last.endsWith('|')) {
-      final pipe = text.lastIndexOf('|');
-      return '${text.substring(0, pipe).trimRight()} $_cursorSentinel '
-          '${text.substring(pipe)}';
-    }
-    return '$text$_cursorSentinel';
-  }
-
-  static final _fenceLine = RegExp(r'^(?:>\s*)*(?:`{3,}|~{3,})\s*$');
 
   static InlineSpan _inlineCodeBuilder(BuildContext context, String code, TextStyle style, InlineCodeStyle codeStyle) =>
       CodeTextSpan(
@@ -648,6 +668,7 @@ class MarkdownBody extends StatefulWidget {
 
 class _MarkdownBodyState extends State<MarkdownBody> {
   StreamingMarkdownRepair? _repair;
+  StreamingMarkdownPreparation? _preparation;
 
   // Preparation depends only on text and streaming, not theme, text scale or
   // selection. Keep one result for this mounted body; unrelated stream rows
@@ -655,16 +676,16 @@ class _MarkdownBodyState extends State<MarkdownBody> {
   late String _source = _prepare();
 
   String _prepare() {
-    if (widget.reveal) {
-      return MarkdownBody._prepareRevealed(widget.text, repairBareViews: widget.repairBareViews);
+    final streaming = widget.streaming && !widget.reveal;
+    final repairBareViews = widget.repairBareViews;
+    String prepare(String text) =>
+        MarkdownBody._prepareMarkdown(text, repairBareViews: repairBareViews, streaming: streaming);
+    if (widget.streaming && widget.text.length >= MarkdownBody.blockLength) {
+      _preparation ??= StreamingMarkdownPreparation(prepare);
     }
-    _repair = widget.streaming ? (_repair ?? StreamingMarkdownRepair()) : null;
-    return MarkdownBody._prepareSource(
-      widget.text,
-      streaming: widget.streaming,
-      repairBareViews: widget.repairBareViews,
-      repair: _repair,
-    );
+    final source = _preparation?.prepare(widget.text) ?? prepare(widget.text);
+    _repair = streaming ? (_repair ?? StreamingMarkdownRepair()) : null;
+    return _repair == null ? source : _repair!.repair(source, cursor: _cursorSentinel);
   }
 
   /// 这棵树里有没有 ProviderScope。只在依赖变化时向上找一次 —— 正文随流式
@@ -676,6 +697,9 @@ class _MarkdownBodyState extends State<MarkdownBody> {
 
   /// Finished code blocks of a revealed reply: see [_RevealStreaming.blocks].
   final _blocks = <String, Widget>{};
+
+  /// Per-message auto-expand budget for `message.fences` plugin views.
+  final _fenceBudget = NativeFenceBudgetController();
 
   /// Drawn in blocks ([MarkdownBody.blockLength]). Decided once and kept: a
   /// streamed reply keeps its tree when it finishes.
@@ -704,14 +728,20 @@ class _MarkdownBodyState extends State<MarkdownBody> {
   @override
   void didUpdateWidget(MarkdownBody oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (oldWidget.text != widget.text ||
+    final modeChanged =
         oldWidget.streaming != widget.streaming ||
         oldWidget.reveal != widget.reveal ||
-        oldWidget.repairBareViews != widget.repairBareViews) {
+        oldWidget.repairBareViews != widget.repairBareViews;
+    if (modeChanged) _preparation = null;
+    if (oldWidget.text != widget.text || modeChanged) {
+      if (!widget.text.startsWith(oldWidget.text)) _fenceBudget.reset();
       _source = _prepare();
     }
     _blocked = _blocked || _wantsBlocks();
-    if (oldWidget.reveal != widget.reveal) _built.clear();
+    if (oldWidget.reveal != widget.reveal) {
+      _built.clear();
+      _blocks.clear();
+    }
   }
 
   /// [data] as one GptMarkdown; [live] when it is still being written.
@@ -753,6 +783,7 @@ class _MarkdownBodyState extends State<MarkdownBody> {
   _MarkdownBlocks _blocksFor(TextStyle body) {
     if (_builtStyle != body) {
       _built.clear();
+      _blocks.clear();
       _builtStyle = body;
     }
     final blocks = _split.update(_source);
@@ -775,6 +806,9 @@ class _MarkdownBodyState extends State<MarkdownBody> {
         } else {
           _built.add(built);
         }
+      } else if (!identical(built.text, text)) {
+        // Keep the widget, and recognize the splitter's current string next time.
+        _built[i] = (text: text, live: live, widget: built.widget);
       }
       children.add(built.widget);
     }
@@ -836,12 +870,40 @@ class _MarkdownBodyState extends State<MarkdownBody> {
       markdown = MarkdownReplyScope(reply: false, child: markdown);
     }
     if (widget.reveal) markdown = _RevealStreaming(streaming: widget.streaming, blocks: _blocks, child: markdown);
-    if (widget.selectable) markdown = SelectionArea(child: markdown);
-    return MarkdownImageFont(
-      size: body.fontSize!,
-      child: MarkdownGalleryScope(child: markdown),
+    if (widget.selectable) markdown = SelectionArea(selectionControls: glassSelectionControls, child: markdown);
+    return NativeFenceBudget(
+      controller: _fenceBudget,
+      child: MarkdownImageFont(
+        size: body.fontSize!,
+        child: MarkdownGalleryScope(child: markdown),
+      ),
     );
   }
+}
+
+/// Content-sized like an intrinsic column, bounded by the chat's width limit.
+class _CappedIntrinsicColumnWidth extends TableColumnWidth {
+  const _CappedIntrinsicColumnWidth(this.limit);
+
+  final double limit;
+
+  double _widest(Iterable<RenderBox> cells, double Function(RenderBox) measure) {
+    var widest = 0.0;
+    for (final cell in cells) {
+      final width = measure(cell);
+      if (width >= limit) return limit;
+      if (width > widest) widest = width;
+    }
+    return widest;
+  }
+
+  @override
+  double minIntrinsicWidth(Iterable<RenderBox> cells, double containerWidth) =>
+      _widest(cells, (cell) => cell.getMinIntrinsicWidth(double.infinity));
+
+  @override
+  double maxIntrinsicWidth(Iterable<RenderBox> cells, double containerWidth) =>
+      _widest(cells, (cell) => cell.getMaxIntrinsicWidth(double.infinity));
 }
 
 /// A reply heading in the pack's heading style. A widget of its own, so it

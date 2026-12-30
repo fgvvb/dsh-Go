@@ -5,6 +5,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:url_launcher/url_launcher.dart';
 
+import '../../feel/feel.dart';
 import '../../l10n/l10n.dart';
 import '../../state/phone_state.dart';
 import '../common/app_dialog.dart';
@@ -235,6 +236,7 @@ class _PhoneDndPageState extends ConsumerState<PhoneDndPage> {
 
   @override
   Widget build(BuildContext context) {
+    ref.watch(phoneSettingsObservingProvider);
     final l10n = context.l10n;
     final status = ref.watch(phoneProvider.select((s) => s.status));
     final bg = status.background;
@@ -290,10 +292,12 @@ class _PhoneDndPageState extends ConsumerState<PhoneDndPage> {
                 subtitleMaxLines: 4,
                 trailing: Switch(
                   value: bg.previewEnabled,
-                  onChanged: !_ready || _busy
-                      ? null
-                      : (enabled) =>
-                            unawaited(_run(() async => PhoneResult(await _phone.setBackgroundPreview(enabled)))),
+                  onChanged: feelToggle(
+                    !_ready || _busy
+                        ? null
+                        : (enabled) =>
+                              unawaited(_run(() async => PhoneResult(await _phone.setBackgroundPreview(enabled)))),
+                  ),
                 ),
               ),
               if (bg.previewEnabled)
@@ -455,7 +459,7 @@ class _PhoneDndPageState extends ConsumerState<PhoneDndPage> {
         // What keeping means is the consent: never cut short.
         subtitleMaxLines: 8,
         onTap: !_ready || _busy ? null : () => toggle(!keep.enabled),
-        trailing: Switch(value: keep.enabled, onChanged: !_ready || _busy ? null : toggle),
+        trailing: Switch(value: keep.enabled, onChanged: feelToggle(!_ready || _busy ? null : toggle)),
       ),
     );
   }

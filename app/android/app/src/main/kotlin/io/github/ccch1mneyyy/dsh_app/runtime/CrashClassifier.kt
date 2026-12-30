@@ -79,8 +79,8 @@ object CrashClassifier {
     private val FATAL = listOf(
         Regex("^dsh: startup failed:"),
         Regex("^dsh: fatal (uncaught exception|load failure):"),
-        // Thrown before startup proper: a malformed patch layer, a .env with a launch-only variable, ...
-        Regex("^[A-Za-z]*Error: dsh: "),
+        // Thrown before startup proper: a malformed patch layer, a .env with a launch-only variable, or local-web prep.
+        Regex("^[A-Za-z]*Error: dsh(?:-app)?: "),
         Regex("^dsh: profile startup and cleanup failed"),
     )
     private val HEAP_OOM = Regex(
@@ -136,6 +136,11 @@ object CrashClassifier {
 
     fun isFatal(line: String): Boolean = FATAL.any { it.containsMatchIn(line) }
 
+    fun isNoSpaceError(error: Throwable): Boolean =
+        generateSequence(error) { it.cause }
+            .take(16)
+            .any { NO_SPACE.containsMatchIn(it.message.orEmpty()) }
+
     fun isProotCompatibilityFailure(failure: RunFailure, tail: List<String>): Boolean =
         failure.kind == FailureKind.LAUNCH_FAILED && failure.exitCode == 126 &&
             "sh: 0: getcwd() failed: Function not implemented" in tail &&
@@ -159,7 +164,8 @@ object CrashClassifier {
         // V8 running out of heap while starting or just after counts like a DSH fatal (#75);
         // later it stays KILLED, which restarts. Neither names a culprit plugin.
         val early = exitCode != 0 && (readyAt == null || now - readyAt <= EARLY_WINDOW_MS)
-        val fatal = tail.firstOrNull(::isFatal) ?: tail.firstOrNull { HEAP_OOM.matches(it) }?.takeIf { early }
+        val heapFailure = if (exitCode != 0) tail.firstOrNull { HEAP_OOM.matches(it) } else null
+        val fatal = tail.firstOrNull(::isFatal) ?: heapFailure?.takeIf { early }
         val launch = if (readyAt == null && exitCode != 0) tail.firstOrNull {
             EXEC_FAILED.matches(it) || (!directEngine && (PROOT_EXEC_FAILED.matches(it) || it == PROOT_ASSERT_FAILED ||
                 (exitCode == 127 && it == ENV_SHELL_EXEC_FAILED))) ||
@@ -188,6 +194,7 @@ object CrashClassifier {
             at = wallClock,
             safeMode = safeMode,
             summary = fatal?.let(::summarize)
+                ?: heapFailure?.takeIf { kind == FailureKind.KILLED }
                 ?: (if (kind == FailureKind.LAUNCH_FAILED) launch else tail.lastOrNull { NO_SPACE.containsMatchIn(it) })
                     ?.let(::summarize),
             requiredRows = required.toList(),

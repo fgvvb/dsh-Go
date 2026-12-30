@@ -1,6 +1,8 @@
 // SOURCE_CONTROLLED: actual Domain, JSON backend, PID lock and temp-file IO.
-// The harness omits unused Cordis configuration schemas, not storage behavior.
-// statfs is overridden only to exercise the verified-local branch on CI overlay.
+// The legacy harness omits only unused Cordis configuration schemas. The 0.3
+// runtime fixture forwards whole verified modules, including their schemas.
+// statfs is overridden only to exercise the local branch on an unsupported CI
+// filesystem; companion-task-storage-runtime tests the actual statfs boundary.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {mkdtemp, rm, readFile, writeFile, symlink, stat} from 'node:fs/promises';
@@ -55,6 +57,19 @@ async function readyToPublish(store,id='t-1') {
 }
 const artifact = {relativePath:'今日待办.md',mediaType:'text/markdown',size:9,sha256:'a'.repeat(64),
   identity:'1:3',verifiedAtMs:2,sourceCount:1};
+
+test('an empty task store builds the record validator only on the first task write', async t => {
+  // Count the factory in the pinned Zod lazy schema through the routed store.
+  const definition = recordSchema.def;
+  const factory = definition.getter;
+  let builds = 0;
+  t.mock.method(definition, 'getter', () => { builds++; return factory(); });
+  const {store} = await opened(t);
+  assert.equal(builds, 0);
+  await store.cancel('first-task', cancel(store));
+  await store.cancel('second-task', cancel(store));
+  assert.equal(builds, 1);
+});
 
 test('actual routed backend persists host identity; close/reopen keeps it',async t=>{
   const {store,root}=await opened(t);const id=store.hostStoreId;
@@ -204,8 +219,9 @@ test('real backend.close waits held physical publication before releasing the li
     assert.equal((await stat(join(root,'actual-effect.md'))).isFile(),true);return {artifact,elapsedMs:4,state:'done',reason:null};});
   await active;const closing=backend.close();const other=owners(root);let loaded=false;
   const next=openCompanionTaskStore({...other,fs}).then(value=>{loaded=true;return value;});
-  await delay(40);assert.equal(loaded,false);assert.equal(store.stopping,true);
-  release();await operation;await closing;const second=await next;
+  try {await delay(40);assert.equal(loaded,false);assert.equal(store.stopping,true);}
+  finally {release();}
+  await operation;await closing;const second=await next;
   assert.equal(second.snapshot('t-1').artifacts.length,1);assert.equal(await readFile(join(root,'actual-effect.md'),'utf8'),'one actual effect');
   await second.close();await other.backend.close();
 });

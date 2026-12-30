@@ -9,6 +9,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../feel/feel.dart';
 import '../../l10n/l10n.dart';
 import '../../state/chat_state.dart';
 import '../common/app_sheet.dart';
@@ -139,6 +140,7 @@ class _ToolStep extends StatelessWidget {
         view.phoneResult!.word,
         view.phoneResult!.isFault ? dsh.danger : dsh.textTertiary,
       ),
+      ToolStatus.succeeded when view.searchIncomplete => (l10n.activityStepIncomplete, dsh.warning),
       ToolStatus.succeeded => (l10n.activityStepSuccess, dsh.success),
       ToolStatus.failed when view.sandboxBlocked => (l10n.activityStepNeedsPermission, dsh.textTertiary),
       ToolStatus.failed => (l10n.commonFailed, dsh.danger),
@@ -256,7 +258,7 @@ class _ToolStep extends StatelessWidget {
         );
       }
     }
-    final result = tool.resultText.trimRight();
+    final result = view.shownResultText.trimRight();
     if (result.isNotEmpty) {
       // A phone tool's reported outcome that isn't a fault (HarmonyOS) isn't an error.
       final fault = view.phoneResult?.isFault ?? true;
@@ -361,14 +363,18 @@ class _ModelStep extends StatelessWidget {
     final sections = <Widget>[FactsCard(title: l10n.activityStepTiming, facts: timing)];
     if (usage != null) {
       final input = usage.inputTokens + (usage.cacheReadTokens ?? 0) + (usage.cacheWriteTokens ?? 0);
+      // Older SIWC logs also omitted explicit zeroes, so a missing split cannot prove a miss.
+      final showCacheSplit = span.provider != Subscription.chatgptOfficial.wire || usage.cacheReadTokens != null;
       final reasoning = usage.reasoningTokens;
       sections.add(
         FactsCard(
           title: l10n.activityUsage,
           facts: [
             (l10n.activityInput, _measure(context, formatTokens(input))),
-            (l10n.activityStepCacheHit, _measure(context, formatTokens(usage.cacheReadTokens ?? 0))),
-            (l10n.activityStepCacheMiss, _measure(context, formatTokens(usage.inputTokens))),
+            if (showCacheSplit) ...[
+              (l10n.activityStepCacheHit, _measure(context, formatTokens(usage.cacheReadTokens ?? 0))),
+              (l10n.activityStepCacheMiss, _measure(context, formatTokens(usage.inputTokens))),
+            ],
             if ((usage.cacheWriteTokens ?? 0) > 0)
               (l10n.activityStepCacheWrite, _measure(context, formatTokens(usage.cacheWriteTokens!))),
             (l10n.activityOutput, _measure(context, formatTokens(usage.outputTokens))),
@@ -698,7 +704,7 @@ class CodeSection extends StatelessWidget {
               style: IconButton.styleFrom(minimumSize: const Size(40, 40), foregroundColor: dsh.textTertiary),
               onPressed: () async {
                 final messenger = ScaffoldMessenger.maybeOf(context);
-                HapticFeedback.lightImpact();
+                Feel.tap();
                 await Clipboard.setData(ClipboardData(text: text));
                 messenger?.showBriefNotice(l10n.activityStepCopiedSection(title));
               },

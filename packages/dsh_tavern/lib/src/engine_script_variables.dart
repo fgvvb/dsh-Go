@@ -473,7 +473,7 @@ extension _ScriptVariableOperations on _ScriptCoordinator {
           saved = await engine._libraryOperation(() async {
             final id = target.characterId!;
             engine._authoringAuthority.checkWritable('character:$id');
-            final record = await engine._library.read(id);
+            final record = await engine._library.readMetadata(id);
             if (record == null) {
               throw _scriptError(TavernScriptErrorCode.notFound, 'variables', 'Character not found.');
             }
@@ -504,7 +504,7 @@ extension _ScriptVariableOperations on _ScriptCoordinator {
             saved = await engine._libraryOperation(() async {
               final id = owner.assetId!;
               engine._authoringAuthority.checkWritable('character:$id');
-              final record = await engine._library.read(id);
+              final record = await engine._library.readMetadata(id);
               if (record == null) {
                 throw _scriptError(TavernScriptErrorCode.notFound, 'variables', 'Script character not found.');
               }
@@ -601,7 +601,7 @@ extension _ScriptVariableOperations on _ScriptCoordinator {
         },
       );
       engine._characterCache = null;
-      engine._cacheCharacterDetail(id, Future.value(record));
+      engine._cacheCharacterRecord(id, record);
       engine._notifyLists();
     } catch (error, stack) {
       // card.json can commit before its derived summary fails. Evict and read
@@ -610,12 +610,12 @@ extension _ScriptVariableOperations on _ScriptCoordinator {
       unawaited(engine._characterDetails.remove(id));
       StoredCharacter? actual;
       try {
-        actual = await engine._library.read(id);
+        actual = await engine._library.readMetadata(id);
       } catch (_) {
         /* Preserve the original storage issue. */
       }
       if (actual != null) {
-        engine._cacheCharacterDetail(id, Future.value(actual));
+        engine._cacheCharacterRecord(id, actual);
       }
       final reported = _scriptReportedFailure(error);
       if (reported != null) Error.throwWithStackTrace(reported, stack);

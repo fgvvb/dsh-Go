@@ -42,6 +42,7 @@ import io.github.ccch1mneyyy.dsh_app.notify.LiveActivity
 class PetOverlayPlugin : FlutterPlugin, ActivityAware {
     private lateinit var context: Context
     private lateinit var channel: MethodChannel
+    private lateinit var assetResolver: (String) -> String
     private var activity: Activity? = null
 
     private var engineBinding: FlutterPlugin.FlutterPluginBinding? = null
@@ -54,7 +55,9 @@ class PetOverlayPlugin : FlutterPlugin, ActivityAware {
         val currentChannel = MethodChannel(binding.binaryMessenger, CHANNEL)
         channel = currentChannel
         val assets = binding.flutterAssets
-        PetOverlay.init(context) { path -> assets.getAssetFilePathByName(path) }
+        assetResolver = { path -> assets.getAssetFilePathByName(path) }
+        // Defer SharedPreferences/receiver setup off DshFlutterEngine.getOrCreate(); bind assets only.
+        PetOverlay.bindAssets(context, assetResolver)
         var token = 0L
         token = PetOverlay.attachProducer(object : PetOverlay.Listener {
             override fun onStatus(status: Map<String, Any?>) {
@@ -94,6 +97,7 @@ class PetOverlayPlugin : FlutterPlugin, ActivityAware {
     }
 
     private fun onMethodCall(call: MethodCall, result: MethodChannel.Result) {
+        PetOverlay.init(context, assetResolver)
         when (call.method) {
             "push" -> {
                 (call.arguments as? Map<*, *>)?.let(PetOverlay::push)
@@ -115,9 +119,20 @@ class PetOverlayPlugin : FlutterPlugin, ActivityAware {
                 PetOverlay.companionMode(call.argument<Boolean>("enabled") == true, call.argument<String>("name"))
                 result.success(null)
             }
-            "companionLine" -> result.success(PetOverlay.companionLine(
-                call.argument<String>("id"), call.argument<String>("text"), call.argument<String>("emotion"),
-                call.argument<Boolean>("speaking") == true))
+            "companionLine" -> {
+                if (call.hasArgument("noticeEpoch")) {
+                    val expected = call.argument<Any>("noticeEpoch")
+                    if ((expected !is Long && expected !is Int) ||
+                        !io.github.ccch1mneyyy.dsh_app.companion.CompanionNotices.get(context)
+                            .allows((expected as Number).toLong())) {
+                        result.success(false)
+                        return
+                    }
+                }
+                result.success(PetOverlay.companionLine(
+                    call.argument<String>("id"), call.argument<String>("text"), call.argument<String>("emotion"),
+                    call.argument<Boolean>("speaking") == true))
+            }
             "companionSpeech" -> {
                 PetOverlay.companionSpeech(call.argument<String>("id"),
                     call.argument<Number>("chars")?.toInt() ?: 0, call.argument<Boolean>("speaking") == true)

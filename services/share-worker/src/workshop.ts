@@ -4,12 +4,14 @@
 import { json, readExactly } from './api';
 import type { Env } from './env';
 import { COMMON, matchesEtag, parseHttpDate, serveObject, type Ctx } from './files';
+import { recordPassiveWorkshopDownload } from './market-stats';
 import { record } from './pet-catalog';
 import { readBounded, storedAsset } from './pet-market-io';
 import { account, admin, enabled, features, jsonBody, limitBurst, quota, user } from './workshop-auth';
 import { WORKSHOP_ADMIN_HTML, WORKSHOP_ADMIN_SCRIPT } from './workshop-admin-page';
-import { assetUrl, blobKey, encoder, EXPANDED_CAP, id, KINDS, kind, LICENSES, MEMBER_CAP, metadata, PREVIEW_CONTRACT, previewKey, releaseId,
+import { assetUrl, blobKey, CATEGORIES, encoder, EXPANDED_CAP, id, identity, KINDS, kind, LICENSES, MEMBER_CAP, metadata, PREVIEW_CONTRACT, previewKey, previewUrl, releaseId,
   requireWorkshop as need, sha256, validVersion, text, UPLOAD_CAP, WorkshopError, type PublicPreview, type SubmissionMeta } from './workshop-common';
+import { publicCatalog, publicImage } from './workshop-public-cache';
 import { validatePack } from './workshop-pack';
 import { checkPreviewRequest, derivePreview, validatePublicPng } from './workshop-preview';
 import { emptyInspection, inspectPack, inspectionPage, readPreview } from './workshop-inspection';
@@ -146,10 +148,12 @@ async function previewBytes(env: Env, preview: PublicPreview): Promise<Uint8Arra
   const bytes = await readBounded(object.body, preview.size);
   need(bytes.length === preview.size && await sha256(bytes) === preview.sha256, 'storage_unavailable', 503); return bytes;
 }
-async function servePreview(request: Request, env: Env, preview: PublicPreview): Promise<Response> {
+async function servePreview(request: Request, env: Env, preview: PublicPreview, ctx?: Ctx): Promise<Response> {
   let bytes: Uint8Array | null = null;
   if (request.method === 'HEAD') {
     need(storedAsset(await env.BUCKET.head(previewKey(preview.sha256)), { ...preview, url: preview.path }), 'storage_unavailable', 503);
+  } else if (ctx) {
+    bytes = await publicImage(ctx, new URL(request.url), preview, () => previewBytes(env, preview));
   } else bytes = await previewBytes(env, preview);
   // Images have no Range/304 protocol. Authorization precedes storage even
   // when clients send conditional headers; the body is always this exact PNG.
@@ -174,7 +178,10 @@ async function serveBlob(request: Request, env: Env, ctx: Ctx, meta: SubmissionM
   const ifRange = request.headers.get('If-Range');
   if (request.headers.has('Range') && ifRange !== null) {
     const date = parseHttpDate(ifRange), matches = ifRange.trim() === head.httpEtag || date !== null && Math.floor(head.uploaded.getTime() / 1000) * 1000 === date;
-    if (!matches) { const headers = new Headers(request.headers); headers.delete('Range'); input = new Request(request, { headers }); }
+    const headers = new Headers(request.headers);
+    headers.delete('If-Range');
+    if (!matches) headers.delete('Range');
+    input = new Request(request, { headers });
   }
   const bucket = {
     head: async (key: string) => checked(await env.BUCKET.head(key)),
@@ -190,27 +197,36 @@ async function publicRoute(request: Request, env: Env, ctx: Ctx, url: URL): Prom
   method(request, 'GET', 'HEAD'); await limitBurst(request, env, false, picture ? 'workshop-preview' : 'workshop');
   const flags = features(env), companions = url.pathname === '/market/companions.json';
   if (companions || url.pathname.startsWith('/market/workshop/companion/')) need(flags.companion, 'companion_disabled', 503);
-  const snapshot = await loadState(env);
-  if (url.pathname === '/market/workshop.json' || companions) {
-    const body = JSON.stringify(catalog(snapshot.state, flags, companions)), tag = `"${await sha256(body)}"`;
+  if (picture || url.pathname === '/market/workshop.json' || companions) {
+    const published = companions ? null : await publicCatalog(env, flags, ctx, url);
+    if (picture) {
+      const preview = published!.previews.get(url.pathname);
+      need(preview, 'not_found', 404);
+      return servePreview(request, env, preview, ctx);
+    }
+    const body = published?.body ?? JSON.stringify(catalog((await loadState(env)).state, flags, true));
+    const tag = published?.tag ?? `"${await sha256(body)}"`;
     const headers = { ...COMMON, 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-cache, must-revalidate', ETag: tag };
     if (matchesEtag(request.headers.get('If-None-Match'), tag)) return new Response(null, { status: 304, headers });
     return new Response(request.method === 'HEAD' ? null : body, { headers: { ...headers, 'Content-Length': String(encoder.encode(body).length) } });
   }
-  if (picture) {
-    const state = snapshot.state, byId = new Map(state.submissions.map(s => [s.submissionId, s]));
-    const submission = state.current.map(sid => byId.get(sid)).find(s => s?.preview?.path === url.pathname);
-    need(submission?.status === 'approved' && submission.preview, 'not_found', 404);
-    const key = releaseId(submission.metadata), release = state.releases.find(r => releaseId(r) === key);
-    need(release && release.sha256 === submission.metadata.sha256 && release.size === submission.metadata.size &&
-      !state.withdrawn.some(w => releaseId(w) === key), 'not_found', 404);
-    return servePreview(request, env, submission.preview);
-  }
   const match = /^\/market\/workshop\/(pet|companion|theme)\/([^/]+)\/([^/]+)\/([a-f0-9]{64})\.zip$/.exec(url.pathname);
   need(match, 'not_found', 404);
+  const snapshot = await loadState(env);
   const s = snapshot.state.current.map(sid => find(snapshot.state, sid)).find(s => assetUrl(s.metadata) === url.pathname);
   need(s, 'not_found', 404);
-  return serveBlob(request, env, ctx, s.metadata);
+  const response = await serveBlob(request, env, ctx, s.metadata);
+  const rangeHeader = request.headers.get('Range')?.trim();
+  const initialDownload = !rangeHeader || rangeHeader === 'bytes=0-';
+  if (
+    request.method === 'GET' &&
+    (response.status === 200 || response.status === 206) &&
+    initialDownload &&
+    request.headers.get('X-Market-Client-Telemetry') !== '1'
+  ) {
+    ctx.waitUntil(recordPassiveWorkshopDownload(env, request, s.metadata.kind, s.metadata.id));
+  }
+  return response;
 }
 async function userRoute(request: Request, env: Env, ctx: Ctx, url: URL): Promise<Response> {
   const path = url.pathname.slice(API.length);
@@ -298,10 +314,65 @@ async function userRoute(request: Request, env: Env, ctx: Ctx, url: URL): Promis
   withdrawSubmission(state, submission, now, explanation, owner);
   await commitState(env, previous, state, now); return json(200, { submission });
 }
+/** A fresh submission id for an admin-repair row, derived like an author
+ *  submission: sha256(origin, accountId, requestId) truncated to 32 hex. */
+async function newSubmissionId(state: State, owner: Owner): Promise<string> {
+  for (let attempt = 0; attempt < 4; attempt++) {
+    const requestId = crypto.randomUUID().replaceAll('-', '');
+    const submissionId = (await sha256(`${owner.accountOrigin}\n${owner.accountId}\n${requestId}`)).slice(0, 32);
+    if (!state.submissions.some(submission => submission.submissionId === submissionId)) return submissionId;
+  }
+  throw new WorkshopError('state_conflict', 409);
+}
+const PATCHABLE_META_KEYS = new Set(['submissionId', 'category', 'tags', 'description', 'title']);
 async function adminRoute(request: Request, env: Env, ctx: Ctx, url: URL): Promise<Response> {
   await admin(request, env);
   const path = url.pathname.slice(`${API}/admin`.length);
   if (path === '/submissions') { method(request, 'GET'); return listSubmissions(await loadState(env), url); }
+  if (path === '/submissions/patch-meta') {
+    method(request, 'POST');
+    const body = await jsonBody(request, 512_000), explanation = reason(body);
+    need(Array.isArray(body.patches) && body.patches.length >= 1 && body.patches.length <= 200, 'bad_request');
+    const seenIds = new Set<string>();
+    const patches: Record<string, unknown>[] = [];
+    for (const raw of body.patches) {
+      need(record(raw) && typeof raw.submissionId === 'string' && SID.test(raw.submissionId) && !seenIds.has(raw.submissionId), 'bad_request');
+      const keys = Object.keys(raw);
+      need(keys.every(k => PATCHABLE_META_KEYS.has(k)) && keys.some(k => k !== 'submissionId'), 'bad_request');
+      seenIds.add(raw.submissionId);
+      patches.push(raw);
+    }
+    const previous = await loadState(env), state = editState(previous), now = new Date().toISOString();
+    const updated: Submission[] = [];
+    for (const patch of patches) {
+      const submission = find(state, patch.submissionId as string);
+      const candidate: Record<string, unknown> = { ...submission.metadata };
+      if ('category' in patch) {
+        if (patch.category === null || patch.category === '') delete candidate.category;
+        else candidate.category = patch.category;
+      }
+      if ('tags' in patch) {
+        if (patch.tags === null) delete candidate.tags;
+        else candidate.tags = patch.tags;
+      }
+      if ('description' in patch) {
+        if (patch.description === null) delete candidate.description;
+        else candidate.description = patch.description;
+      }
+      if ('title' in patch) candidate.title = patch.title;
+      submission.metadata = metadata(candidate);
+      submission.updatedAt = now;
+      updated.push(submission);
+    }
+    audit(state, now, {
+      action: 'patch_meta',
+      actor: 'admin',
+      ...(updated.length === 1 ? { submissionId: updated[0]!.submissionId } : {}),
+      reason: explanation,
+    });
+    await commitState(env, previous, state, now);
+    return json(200, { updated: updated.length, submissions: updated });
+  }
   if (path === '/reports') {
     method(request, 'GET');
     const status = url.searchParams.get('status'), selectedKind = url.searchParams.get('kind');
@@ -341,7 +412,7 @@ async function adminRoute(request: Request, env: Env, ctx: Ctx, url: URL): Promi
     audit(state, now, { action: 'withdraw', actor: 'admin', releaseId: releaseId(release), reason: explanation });
     await commitState(env, previous, state, now); return json(200, { withdrawn });
   }
-  const match = /^\/submissions\/([a-f0-9]{32})(?:\/(archive|review|withdraw|preview|public-preview))?$/.exec(path); need(match, 'not_found', 404);
+  const match = /^\/submissions\/([a-f0-9]{32})(?:\/(archive|review|withdraw|preview|public-preview|rework))?$/.exec(path); need(match, 'not_found', 404);
   const sid = match[1]!;
   if (!match[2]) {
     method(request, 'GET'); await limitBurst(request, env, false); const paging = inspectionPage(url), detail = await submissionDetail(env, sid);
@@ -373,6 +444,67 @@ async function adminRoute(request: Request, env: Env, ctx: Ctx, url: URL): Promi
   if (match[2] === 'archive') {
     method(request, 'GET', 'HEAD'); const submission = find((await loadState(env)).state, sid);
     need(submission.submittedAt, 'not_found', 404); return serveBlob(request, env, ctx, submission.metadata);
+  }
+  if (match[2] === 'rework') {
+    // Admin repair: rebuild one submission from the author's existing archive
+    // with a corrected version and/or a supplied preview, then publish it.
+    // Ownership stays with the author; release bytes stay the same ZIP.
+    method(request, 'POST');
+    // The optional base64 preview (≤2 MiB PNG) makes this body up to ~2.8 MB;
+    // every other admin body stays within the 16 KiB default.
+    const body = await jsonBody(request, 3_000_000), explanation = reason(body);
+    const previous = await loadState(env), source = find(previous.state, sid);
+    need(source.submittedAt, 'submission_state', 409);
+    enabled(env, source.metadata.kind);
+    // An uploaded preview is registered against a declared source, exactly
+    // like an author submission; the kind decides which source that is.
+    let uploaded: Uint8Array | undefined;
+    if (body.preview !== undefined) {
+      need(typeof body.preview === 'string' && body.preview.length > 0 && body.preview.length <= 2_800_000, 'bad_preview');
+      try { uploaded = Uint8Array.from(atob(body.preview), value => value.charCodeAt(0)); } catch { throw new WorkshopError('bad_preview'); }
+    }
+    // Rework preserves the original work id for every package kind.
+    // A different id must go through a new author submission.
+    need(body.id === undefined || body.id === source.metadata.id, 'bad_request');
+    const sourceName = source.metadata.kind === 'pet' ? 'pet-idle' : source.metadata.kind === 'theme' ? 'theme-preview' : 'companion-preview';
+    const meta = metadata({ ...source.metadata,
+      ...(body.version === undefined ? {} : { version: body.version }),
+      ...(uploaded === undefined ? {} : { previewSource: sourceName }) });
+    const target = releaseId(meta), existing = previous.state.releases.find(release => releaseId(release) === target);
+    const holder = previous.state.releases.find(release => identity(release) === identity(meta))?.owner;
+    need(!holder || sameOwner(holder, source.owner), 'owner_conflict', 409);
+    need(!previous.state.withdrawn.some(withdrawal => releaseId(withdrawal) === target), 'version_withdrawn', 409);
+    need(!existing || existing.sha256 === meta.sha256 && existing.size === meta.size, 'version_rewritten', 409);
+    const release = largeArchiveLease(source.metadata.size);
+    let validation: ReturnType<typeof validatePack>, preview: PublicPreview | undefined;
+    try {
+      const bytes = await blobBytes(env, source.metadata);
+      validation = validatePack(bytes, meta, MAX_MOC_VERSION);
+      // An explicit PNG replaces derivation; otherwise a declared preview source
+      // is derived from the archive exactly as a normal submission would be.
+      let image: Uint8Array | undefined;
+      if (uploaded !== undefined) {
+        const info = validatePublicPng(uploaded), digest = await sha256(uploaded);
+        preview = { path: previewUrl(meta, digest), sha256: digest, size: uploaded.length, width: info.width, height: info.height };
+        image = uploaded;
+      } else if (meta.previewSource !== undefined) {
+        const derived = await derivePreview(bytes, meta);
+        if (derived) { preview = derived.descriptor; image = derived.bytes; }
+      }
+      if (preview && image) await putPreview(env, preview, image);
+    } finally { release(); }
+    const now = new Date().toISOString(), state = editState(previous), fresh = await newSubmissionId(state, source.owner);
+    const submission: Submission = { submissionId: fresh, owner: source.owner, metadata: meta, status: 'pending',
+      createdAt: now, updatedAt: now, submittedAt: now, validation, ...(preview ? { preview } : {}) };
+    state.submissions.push(submission);
+    audit(state, now, { action: 'create', actor: 'admin', submissionId: fresh, reason: explanation });
+    audit(state, now, { action: 'submit', actor: 'admin', submissionId: fresh });
+    approve(state, submission, now, explanation);
+    // Only a live pending row is superseded; approved/rejected/withdrawn rows
+    // stay as retained history for the same author.
+    if (source.status === 'pending') withdrawSubmission(state, source, now, `已被管理员修正版 ${fresh} 取代`, 'admin');
+    await commitState(env, previous, state, now);
+    return json(200, { submission, replaced: source.submissionId });
   }
   method(request, 'POST'); const body = await jsonBody(request), explanation = reason(body);
   if (match[2] === 'withdraw') {
@@ -441,7 +573,7 @@ export async function workshop(request: Request, env: Env, ctx: Ctx): Promise<Re
     if (url.pathname === '/workshop/admin') return await adminPage(request);
     if (url.pathname.startsWith('/market/')) return await publicRoute(request, env, ctx, url);
     if (url.pathname === `${API}/capabilities`) {
-      method(request, 'GET'); return json(200, { schema: 1, features: features(env), kinds: KINDS, licenses: LICENSES,
+      method(request, 'GET'); return json(200, { schema: 1, features: features(env), kinds: KINDS, categories: CATEGORIES, licenses: LICENSES,
         account: account(env), maxMocVersion: MAX_MOC_VERSION, preview: PREVIEW_CONTRACT,
         limits: { archiveBytes: UPLOAD_CAP, expandedBytes: EXPANDED_CAP, companionMemberBytes: MEMBER_CAP, companionEntries: 1000, petEntries: 256 } });
     }
